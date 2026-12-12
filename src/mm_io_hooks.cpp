@@ -30,6 +30,8 @@ extern "C" uint32_t IsArcadeControllerEnabledHook();
 
 namespace anyslider
 {
+MmIoIo3Frontend io3Frontend;
+MmIoArcadeSliderFrontend arcadeSliderFrontend;
 namespace
 {
 
@@ -83,8 +85,6 @@ int64_t __fastcall MouseDeviceGateHook(uint8_t enabled)
 MmIoConsumer mmIoConsumer;
 MmIoBoundInputFrontend keyboardFrontend;
 MmIoJoyShockFrontend joyShockFrontend;
-MmIoIo3Frontend io3Frontend;
-MmIoArcadeSliderFrontend arcadeSliderFrontend;
 MmIoSliderModeResolver sliderModeResolver;
 std::atomic_bool arcadeSliderActive = false;
 std::atomic_bool exclusiveControllerActive = false;
@@ -1341,10 +1341,7 @@ bool InitializeMmIoHooks(const MmIoConfig& config)
         return false;
     }
 
-    if (!InitializeMmLedHooks(config.shared_memory_name, [](const mmio::LedOutput& frame) {
-            io3Frontend.SetLeds(frame.io3_bitmap);
-            arcadeSliderFrontend.SetLeds(frame.slider);
-        }, false)) {
+    if (!InitializeMmLedHooks(config.shared_memory_name, false)) {
         Log("LED capture unavailable; Arcade LED restoration skipped; input remains enabled.");
     } else {
         InitializeArcadeLed(config.arcade_led, config.io3.led_use_hardware_position

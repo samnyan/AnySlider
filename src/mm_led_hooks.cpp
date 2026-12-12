@@ -7,9 +7,13 @@
 #include "mm_io/led_output.h"
 #include "anyslider_log.h"
 #include "hook_validation.h"
+#include "mm_io_io3.h"
+#include "mm_io_arcade_slider.h"
 #include <string>
 
 namespace anyslider {
+extern MmIoIo3Frontend io3Frontend;
+extern MmIoArcadeSliderFrontend arcadeSliderFrontend;
 namespace {
 using Pack = uint64_t(__fastcall*)(void*);
 using SetOutput = uint64_t(__fastcall*)(void*, int, char);
@@ -20,16 +24,13 @@ bool active = false;
 int64_t packCount = 0, ioCount = 0;
 MmIoSharedMemory mapping;
 HANDLE ledNotifyEvent = nullptr;
-void (*g_sink)(const mmio::LedOutput&) = nullptr; //也許這個變數需要一個好一點的名字。但我不是很確定這是做什麼用的
 bool installed = false;
 LedSetterBridge setterBridge;
 
-// 唯一跨进程/外设发布入口：Hook 更新内存，然後透過此函式發布。
 void PublishLedData() {
     latest.timestamp_ms = MmIoNowMilliseconds();
     auto buf = mapping.Get();
     if (buf) mmio::PublishLedOutput(*buf, latest);
-    if (g_sink) g_sink(latest);
     if (ledNotifyEvent) SetEvent(ledNotifyEvent);
 }
 uint64_t __fastcall PackHook(void* task) {
@@ -45,6 +46,7 @@ uint64_t __fastcall PackHook(void* task) {
                 if (std::memcmp(latest.slider, payload, sizeof(latest.slider))) {
                     std::memcpy(latest.slider, payload, sizeof(latest.slider));
                     PublishLedData();
+                    arcadeSliderFrontend.SetLeds(latest.slider);
                 }
                 ++packCount;
             }
@@ -59,13 +61,14 @@ uint64_t __fastcall SetOutputHook(void* state, int id, char on) {
         if (std::memcmp(&latest.io3_bitmap, static_cast<uint8_t*>(state) + 216, sizeof(latest.io3_bitmap))) {
             std::memcpy(&latest.io3_bitmap, static_cast<uint8_t*>(state) + 216, sizeof(latest.io3_bitmap));
             PublishLedData();
+            io3Frontend.SetLeds(latest.io3_bitmap);
         }
         ++ioCount;
     }
     return result;
 }
 }
-bool InitializeMmLedHooks(std::wstring_view name, void (*sink)(const mmio::LedOutput&), bool diagnostics) {
+bool InitializeMmLedHooks(std::wstring_view name, bool diagnostics) {
     if (installed) return true;
     auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
@@ -106,7 +109,6 @@ bool InitializeMmLedHooks(std::wstring_view name, void (*sink)(const mmio::LedOu
     }
     installed = true;
     active = true;
-    g_sink = sink;
     StartLedDiagnostics(diagnostics);
     Log("LED: native pending-payload and cabinet output capture installed");
     return true;

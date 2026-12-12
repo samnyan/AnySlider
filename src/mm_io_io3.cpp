@@ -19,7 +19,7 @@ constexpr DWORD kHelloIoctl = 0x80006004;
 constexpr DWORD kTransactIoctl = 0x8000E008;
 constexpr DWORD kSenseIoctl = 0x8000600C;
 constexpr uint32_t kReconnectWaitMs = 1000;
-constexpr auto kInputLease = std::chrono::milliseconds(500);
+constexpr ULONGLONG kInputLease = 500; // milliseconds
 
 // 即使分配或解析抛异常，也必须释放系统资源。
 class ScopedHandle
@@ -176,11 +176,6 @@ class AmexTransport final : public jvs::Transport
         }
         OVERLAPPED overlapped{};
         ScopedHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        if (!event.Get())
-        {
-            Log("IO3: CreateEvent failed: Win32=%lu", GetLastError());
-            return jvs::Result::Error;
-        }
         overlapped.hEvent = event.Get();
         BOOL ok = DeviceIoControl(handle_, code, const_cast<uint8_t *>(input.data()),
                                   static_cast<DWORD>(input.size()), output.data(),
@@ -240,15 +235,17 @@ MmIoIo3Frontend::~MmIoIo3Frontend()
 {
     Shutdown();
 }
-void MmIoIo3Frontend::Initialize(const MmIoIo3Config &config)
+void MmIoIo3Frontend::Initialize(const MmIoIo3Config& config)
 {
     Shutdown();
     config_ = config;
     if (config.enabled)
     {
+        wake_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         worker_ = std::jthread(
             [this](std::stop_token stop)
             {
+                std::stop_callback wakeup(stop, [h = wake_] {SetEvent(h); });
                 Run(stop);
             });
     }
@@ -258,34 +255,40 @@ void MmIoIo3Frontend::Shutdown()
     if (worker_.joinable())
     {
         worker_.request_stop();
-        wake_.notify_all();
         worker_.join();
     }
-    std::lock_guard lock(mutex_);
-    frame_ = {};
+    if (wake_) {
+        CloseHandle(wake_);
+        wake_ = nullptr;
+    }
+    frame_.store(MmIoIo3Frame{}, std::memory_order_relaxed);
     hardware_lamp_snapshot_.store(0, std::memory_order_relaxed);
-    led_bitmap_ = 0;
-    led_available_ = false;
 }
-bool MmIoIo3Frontend::Wait(std::stop_token stop, uint32_t milliseconds)
+bool MmIoIo3Frontend::Wait(std::stop_token stop, uint32_t milliseconds) const
 {
-    std::unique_lock lock(mutex_);
-    wake_.wait_for(lock, stop, std::chrono::milliseconds(milliseconds),
-                   []
-                   {
-                       return false;
-                   });
+    WaitForSingleObject(wake_, milliseconds);
     return !stop.stop_requested();
 }
 void MmIoIo3Frontend::Publish(uint16_t bindingSwitches, bool connected, uint16_t physicalSwitches)
 {
-    std::lock_guard lock(mutex_);
-    frame_.pressed_switches |= bindingSwitches & ~frame_.binding_switches;
-    frame_.binding_switches = connected ? bindingSwitches : 0;
-    frame_.physical_switches = connected ? physicalSwitches : 0;
-    frame_.connected = connected;
-    updated_ = std::chrono::steady_clock::now();
     const uint64_t timestamp = GetTickCount64();
+    updated_.store(timestamp, std::memory_order_relaxed); //先通知對方自己還活著
+
+    if (connected) {
+        MmIoIo3Frame new_frame;
+        new_frame.binding_switches = bindingSwitches;
+        new_frame.physical_switches = physicalSwitches;
+        new_frame.connected = true;
+
+        MmIoIo3Frame old_frame = frame_.load(std::memory_order_relaxed);
+        do {
+            new_frame.pressed_switches = old_frame.pressed_switches | (bindingSwitches & ~old_frame.binding_switches);
+        } while (!frame_.compare_exchange_weak(old_frame, new_frame, std::memory_order_release, std::memory_order_relaxed));
+    }
+    else {
+        frame_.store(MmIoIo3Frame{}, std::memory_order_release);
+    }
+
     hardware_lamp_snapshot_.store(connected ? (timestamp << 4) | io3_lamp::HeldFromHardware(physicalSwitches)
                                             : 0,
                                   std::memory_order_relaxed);
@@ -305,26 +308,29 @@ bool MmIoIo3Frontend::ReadHardwareLampHeld(uint32_t &held)
 
 void MmIoIo3Frontend::SetLeds(uint32_t bitmap)
 {
-    std::lock_guard lock(mutex_);
-    led_bitmap_ = bitmap;
-    led_available_ = true;
+    led_bitmap_.store(bitmap, std::memory_order_relaxed);
 }
 MmIoIo3Frame MmIoIo3Frontend::Consume()
 {
-    std::lock_guard lock(mutex_);
-    if (frame_.connected && std::chrono::steady_clock::now() - updated_ > kInputLease)
+    MmIoIo3Frame result = frame_.load(std::memory_order_acquire);
+    MmIoIo3Frame pressed_cleared;
+    do {
+        pressed_cleared = result;
+        pressed_cleared.pressed_switches = 0;
+    } while (!frame_.compare_exchange_weak(result, pressed_cleared, std::memory_order_acq_rel, std::memory_order_acquire));
+
+    if (result.connected && GetTickCount64() - updated_.load(std::memory_order_relaxed) > kInputLease) // updated_僅用於判斷生產者是否還活著，與資料無關，無須一致
     {
-        frame_.binding_switches = 0;
-        frame_.pressed_switches = 0;
-        frame_.physical_switches = 0;
-        frame_.connected = false;
+        result.binding_switches = 0;
+        result.pressed_switches = 0;
+        result.physical_switches = 0;
+        result.connected = false;
+        frame_.store(result, std::memory_order_relaxed);
     }
-    const auto result = frame_;
-    frame_.pressed_switches = 0;
     return result;
 }
 // 连接成功后的工作循环：先读取输入，再按需写灯，最后可中断地等待。
-// transport/session 由同一个线程独占；mutex_ 只保护小快照，不包住驱动IO。
+// transport/session 由同一个线程独占
 // 保持单一请求/回复owner：不要为灯写另开并发JVS事务，否则可能消费错回复。
 void MmIoIo3Frontend::RunSession(std::stop_token stop, jvs::Transport &transport, jvs::Session &session)
 {
@@ -334,29 +340,21 @@ void MmIoIo3Frontend::RunSession(std::stop_token stop, jvs::Transport &transport
             node.id.c_str(), node.players, node.switches, node.command_version, node.jvs_version,
             node.communication_version);
     }
-    bool ledSent = false;
-    uint32_t sentBitmap = 0;
+    uint32_t sentBitmap = 0xFFFFFFFF;
     auto nextLed = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
     while (!stop.stop_requested() && session.Poll(transport))
     {
         Publish(session.BindingSwitches(), true, session.PhysicalSwitches());
-        uint32_t bitmap;
-        bool available;
-        {
-            std::lock_guard lock(mutex_);
-            bitmap = led_bitmap_;
-            available = led_available_;
-        }
+        uint32_t bitmap = led_bitmap_.load(std::memory_order_relaxed);
         const auto now = std::chrono::steady_clock::now();
         // 单一请求/回复owner；每次先poll，再消费最新灯帧，不累计历史。
-        if (available && now >= nextLed && (!ledSent || bitmap != sentBitmap))
+        if (bitmap != sentBitmap && now >= nextLed)
         {
             if (!session.WriteLeds(transport, bitmap))
             {
                 break;
             }
             sentBitmap = bitmap;
-            ledSent = true;
             // 从完成时间开始限速；慢设备留出至少3倍写入耗时的输入窗口。
             // 不用发送前的now：否则慢写返回时限额早已过期，容易连续写灯。
             const auto completed = std::chrono::steady_clock::now();

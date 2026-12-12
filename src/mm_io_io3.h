@@ -8,6 +8,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+typedef void* HANDLE;
 
 namespace anyslider
 {
@@ -41,19 +42,17 @@ public:
 private:
     void Run(std::stop_token stop);
     void RunSession(std::stop_token stop, jvs::Transport& transport, jvs::Session& session);
-    bool Wait(std::stop_token stop, uint32_t milliseconds);
+    bool Wait(std::stop_token stop, uint32_t milliseconds) const;
     void Publish(uint16_t bindingSwitches, bool connected, uint16_t physicalSwitches = 0);
     MmIoIo3Config config_;
-    std::mutex mutex_;
-    std::condition_variable_any wake_;
-    MmIoIo3Frame frame_;
+    HANDLE wake_;
+    std::atomic<MmIoIo3Frame> frame_;
+    static_assert(std::atomic<MmIoIo3Frame>::is_always_lock_free);
     // 单个原子快照：高位为毫秒时间，低4位为物理灯按下掩码。
     // 0表示断开；Lamp hook 无需取得输入边沿的锁。
     std::atomic_uint64_t hardware_lamp_snapshot_ = 0;
-    uint32_t led_bitmap_ = 0;
-    bool led_available_ = false;
-    std::chrono::steady_clock::time_point updated_{};
-    // 最后声明，确保异常销毁时线程先结束，再销毁其依赖的同步对象。
+    std::atomic_uint32_t led_bitmap_ = 0xFFFFFFFF;
+    std::atomic_uint64_t updated_{}; //GetTickCount64() timepoint
     std::jthread worker_;
 };
 }

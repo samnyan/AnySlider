@@ -236,7 +236,7 @@ void MmIoArcadeSliderFrontend::Publish(const std::array<uint8_t, mmio::kTouchCel
 }
 void MmIoArcadeSliderFrontend::SetLeds(const uint8_t (&payload)[97])
 {
-    if (payload[0] != 0x3f)
+    if (!config_.enabled || payload[0] != 0x3f)
     {
         return;
     }
