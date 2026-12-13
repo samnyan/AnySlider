@@ -3,10 +3,8 @@
 #include "mm_io_io3.h"
 #include "mm_io_jvs.h"
 #include "anyslider_log.h"
-#include <algorithm>
 #include <array>
 #include <exception>
-#include <iterator>
 #include <cstring>
 #include <vector>
 
@@ -266,8 +264,7 @@ void MmIoIo3Frontend::Shutdown()
 }
 bool MmIoIo3Frontend::Wait(std::stop_token stop, uint32_t milliseconds) const
 {
-    WaitForSingleObject(wake_, milliseconds);
-    return !stop.stop_requested();
+    return WAIT_TIMEOUT == WaitForSingleObject(wake_, milliseconds) && !stop.stop_requested();
 }
 void MmIoIo3Frontend::Publish(uint16_t bindingSwitches, bool connected, uint16_t physicalSwitches)
 {

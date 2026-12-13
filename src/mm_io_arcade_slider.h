@@ -1,9 +1,6 @@
 #pragma once
 #include "mm_io/shared_memory.h"
 #include <array>
-#include <chrono>
-#include <condition_variable>
-#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
@@ -40,6 +37,7 @@ struct MmIoArcadeSliderFrame
     uint8_t touch_cells[mmio::kTouchCellCount]{};
     bool connected = false;
 };
+typedef void* HANDLE;
 class MmIoArcadeSliderFrontend
 {
 public:
@@ -47,18 +45,17 @@ public:
     void Initialize(const MmIoArcadeSliderConfig& config);
     void Shutdown();
     MmIoArcadeSliderFrame Consume();
-    void SetLeds(const uint8_t (&payload)[97]);
+    void SetLeds(std::span<const uint8_t, 97> payload);
+    bool GetLeds(std::span<uint8_t, 97> payload);
+    bool Wait(std::stop_token stop, uint32_t milliseconds) const;
 private:
     void Run(std::stop_token stop);
-    bool Wait(std::stop_token stop, uint32_t milliseconds);
     void Publish(const std::array<uint8_t, mmio::kTouchCellCount>& cells, bool connected);
     MmIoArcadeSliderConfig config_;
-    std::mutex mutex_;
-    std::condition_variable_any wake_;
+    HANDLE wake_;
     MmIoArcadeSliderFrame frame_;
     std::array<uint8_t, 97> led_payload_{};
-    bool led_available_ = false;
-    std::chrono::steady_clock::time_point updated_{};
+    std::atomic_uint64_t updated_{}; //GetTickCount64() timepoint
     std::jthread worker_;
 };
 }

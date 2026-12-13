@@ -5,16 +5,16 @@
 #include <array>
 #include <exception>
 #include <atomic>
-#include <functional>
+#include <span>
+#pragma comment(lib, "volatileaccessu.lib")
 
 namespace anyslider
 {
 namespace
 {
-using Clock = std::chrono::steady_clock;
-constexpr auto kCommandRetry = std::chrono::milliseconds(100);
-constexpr auto kHandshakeTimeout = std::chrono::seconds(2);
-constexpr auto kReportLease = std::chrono::milliseconds(500);
+constexpr auto kCommandRetry = 100;
+constexpr auto kHandshakeTimeout = 2000;
+constexpr auto kReportLease = 500;
 
 class SerialChannel
 {
@@ -156,16 +156,14 @@ class SerialChannel
 };
 
 // Streaming期间只有此线程写灯；恢复固定间隔发送，不以设备ACK作为下一帧门槛。
-void RunLedOutput(std::stop_token stop, SerialChannel &channel,
-                  const std::function<bool(std::array<uint8_t, 97> &)> &snapshot,
-                  std::atomic_bool &failed)
+void RunLedOutput(MmIoArcadeSliderFrontend& self, std::stop_token stop, SerialChannel& channel, std::atomic_bool& failed)
 {
     std::array<uint8_t, 97> sent{};
     bool haveSent = false;
     while (!stop.stop_requested() && !failed.load())
     {
-        std::array<uint8_t, 97> payload{};
-        if (snapshot(payload) && (!haveSent || payload != sent))
+        std::array<uint8_t, 97> payload;
+        if (self.GetLeds(payload) && payload != sent)
         {
             if (!channel.Send(0x02, payload))
             {
@@ -175,7 +173,7 @@ void RunLedOutput(std::stop_token stop, SerialChannel &channel,
             sent = payload;
             haveSent = true;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        self.Wait(stop, 16);
     }
     if (haveSent)
     {
@@ -196,9 +194,11 @@ void MmIoArcadeSliderFrontend::Initialize(const MmIoArcadeSliderConfig &config)
     config_ = config;
     if (config_.enabled)
     {
+        wake_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         worker_ = std::jthread(
             [this](std::stop_token stop)
             {
+                std::stop_callback wakeup(stop, [h = wake_] {SetEvent(h); });
                 Run(stop);
             });
     }
@@ -208,50 +208,48 @@ void MmIoArcadeSliderFrontend::Shutdown()
     if (worker_.joinable())
     {
         worker_.request_stop();
-        wake_.notify_all();
         worker_.join();
     }
-    std::lock_guard lock(mutex_);
-    frame_ = {};
-    led_payload_ = {};
-    led_available_ = false;
+    if (wake_) {
+        CloseHandle(wake_);
+        wake_ = nullptr;
+    }
 }
-bool MmIoArcadeSliderFrontend::Wait(std::stop_token stop, uint32_t milliseconds)
+bool MmIoArcadeSliderFrontend::Wait(std::stop_token stop, uint32_t milliseconds) const
 {
-    std::unique_lock lock(mutex_);
-    wake_.wait_for(lock, stop, std::chrono::milliseconds(milliseconds),
-                   []
-                   {
-                       return false;
-                   });
-    return !stop.stop_requested();
+    return WAIT_TIMEOUT == WaitForSingleObject(wake_, milliseconds) && !stop.stop_requested();
 }
 void MmIoArcadeSliderFrontend::Publish(const std::array<uint8_t, mmio::kTouchCellCount> &cells,
                                        bool connected)
 {
-    std::lock_guard lock(mutex_);
-    std::copy(cells.begin(), cells.end(), frame_.touch_cells);
-    frame_.connected = connected;
-    updated_ = Clock::now();
+    updated_.store(GetTickCount64(), std::memory_order_release);
+    RtlCopyVolatileMemory(frame_.touch_cells, cells.data(), cells.size());
+    std::atomic_ref<bool>(frame_.connected).store(connected, std::memory_order_release);
 }
-void MmIoArcadeSliderFrontend::SetLeds(const uint8_t (&payload)[97])
+MmIoArcadeSliderFrame MmIoArcadeSliderFrontend::Consume()
+{
+    MmIoArcadeSliderFrame frame;
+    if (GetTickCount64() - updated_.load(std::memory_order_acquire) > kReportLease)
+    {
+        frame = {};
+    }
+    else {
+        RtlCopyVolatileMemory(&frame, &frame_, sizeof(frame)); //有可能讀到不一致的資料，但無害 (即便不一致，也依然是有效的資料，且發生機率極小)
+    }
+    return frame;
+}
+void MmIoArcadeSliderFrontend::SetLeds(std::span<const uint8_t, 97> payload)
 {
     if (!config_.enabled || payload[0] != 0x3f)
     {
         return;
     }
-    std::lock_guard lock(mutex_);
-    std::copy(std::begin(payload), std::end(payload), led_payload_.begin());
-    led_available_ = true;
+    RtlCopyVolatileMemory(led_payload_.data(), payload.data(), led_payload_.size());
 }
-MmIoArcadeSliderFrame MmIoArcadeSliderFrontend::Consume()
+bool MmIoArcadeSliderFrontend::GetLeds(std::span<uint8_t, 97> payload)
 {
-    std::lock_guard lock(mutex_);
-    if (frame_.connected && Clock::now() - updated_ > kReportLease)
-    {
-        frame_ = {};
-    }
-    return frame_;
+    RtlCopyVolatileMemory(payload.data(), led_payload_.data(), led_payload_.size()); //有可能讀到不一致的資料，但無害 (頂多有極小的機率下Led在一瞬間看起來略有撕裂)
+    return payload[0] == 0x3f;
 }
 void MmIoArcadeSliderFrontend::Run(std::stop_token stop)
 {
@@ -273,9 +271,9 @@ void MmIoArcadeSliderFrontend::Run(std::stop_token stop)
                 };
                 Stage stage = Stage::Reset;
                 uint8_t pending = 0x10;
-                auto deadline = Clock::now() + kHandshakeTimeout;
-                auto retry = Clock::now();
-                auto lastReport = Clock::now();
+                uint64_t lastReport = GetTickCount64();
+                uint64_t retry = lastReport;
+                uint64_t deadline = lastReport + kHandshakeTimeout;
                 slider::Decoder decoder;
                 bool failed = false;
                 std::atomic_bool outputFailed = false;
@@ -283,7 +281,7 @@ void MmIoArcadeSliderFrontend::Run(std::stop_token stop)
                 std::jthread output;
                 while (!stop.stop_requested() && !failed && !outputFailed.load())
                 {
-                    const auto now = Clock::now();
+                    const uint64_t now = GetTickCount64();
                     if (stage != Stage::Streaming && now >= deadline)
                     {
                         Log("Slider: handshake timeout (command=%02X)", pending);
@@ -345,21 +343,13 @@ void MmIoArcadeSliderFrontend::Run(std::stop_token stop)
                             std::array<uint8_t, mmio::kTouchCellCount> cells{};
                             std::copy(packet.payload.begin(), packet.payload.end(), cells.begin());
                             Publish(cells, true);
-                            lastReport = Clock::now();
+                            lastReport = GetTickCount64();
                             if (stage != Stage::Streaming)
                             {
                                 output = std::jthread(
                                     [this, &channel, &outputFailed](std::stop_token outputStop)
                                     {
-                                        RunLedOutput(
-                                            outputStop, channel,
-                                            [this](std::array<uint8_t, 97> &payload)
-                                            {
-                                                std::lock_guard lock(mutex_);
-                                                payload = led_payload_;
-                                                return led_available_;
-                                            },
-                                            outputFailed);
+                                        RunLedOutput(*this, outputStop, channel, outputFailed);
                                     });
                             }
                             stage = Stage::Streaming;
@@ -369,8 +359,8 @@ void MmIoArcadeSliderFrontend::Run(std::stop_token stop)
                         {
                             continue;
                         }
-                        deadline = Clock::now() + kHandshakeTimeout;
-                        retry = Clock::now();
+                        retry = GetTickCount64();
+                        deadline = retry + kHandshakeTimeout;
                     }
                 }
                 if (output.joinable())
