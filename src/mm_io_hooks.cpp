@@ -1318,7 +1318,7 @@ bool InitializeMmIoHooks(const MmIoConfig& config)
         keyboardFrontend.DisableMouseSlider();
     }
     if (!mmIoConsumer.Initialize(
-            config.shared_memory_name,
+            config.shared_memory_name.c_str(),
             mmio::SupportsArcadeSlider | mmio::SupportsGamepadDualStick,
             config.max_input_lease_ms))
     {
@@ -1341,7 +1341,7 @@ bool InitializeMmIoHooks(const MmIoConfig& config)
         return false;
     }
 
-    if (!InitializeMmLedHooks(config.shared_memory_name, false)) {
+    if (!InitializeMmLedHooks(config.shared_memory_name.c_str(), false)) {
         Log("LED capture unavailable; Arcade LED restoration skipped; input remains enabled.");
     } else {
         InitializeArcadeLed(config.arcade_led, config.io3.led_use_hardware_position

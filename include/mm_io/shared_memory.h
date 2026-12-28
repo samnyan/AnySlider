@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 
 // AnySlider MMIO shared-memory ABI.
 //
@@ -23,8 +24,8 @@ namespace anyslider::mmio
     inline constexpr wchar_t kLedNotifyEventName[] = L"Local\\MMIO_LED_OUTPUT_NOTIFY_EVENT";
 
     inline constexpr uint32_t kMagic = 0x4F494D4D; // "MMIO"
-    inline constexpr uint16_t kAbiMajor = 3;
-    inline constexpr uint16_t kAbiMinor = 1;
+    inline constexpr uint16_t kAbiMajor = 4;
+    inline constexpr uint16_t kAbiMinor = 0;
 
     inline constexpr uint32_t kTouchCellCount = 32;
     inline constexpr uint32_t kGameButtonWordCount = 3;
@@ -161,7 +162,7 @@ namespace anyslider::mmio
     // sequence == N: slot contains snapshot N.
     struct alignas(8) InputSlot
     {
-        volatile int64_t sequence;
+        std::atomic<int64_t> sequence;
         InputSnapshot input;
     };
 
@@ -174,15 +175,15 @@ namespace anyslider::mmio
         uint16_t protocol_major;
         uint16_t protocol_minor;
 
-        uint64_t started_ms;
-        uint64_t heartbeat_ms;
+        std::atomic<uint64_t> started_ms;
+        std::atomic<uint64_t> heartbeat_ms;
 
         // Maximum accepted age of an input snapshot. Should publish
         // even no buttons were changed before the lease expires.
         uint64_t lease_ms;
 
         // Current game state. Unknown when not supported
-        volatile uint32_t game_state;
+        std::atomic<GameState> game_state;
     };
 
 
@@ -220,7 +221,7 @@ namespace anyslider::mmio
         // Latest completely published snapshot.
         // Sequence 0: no valid input.
         // Sequence starts at 1 and increases normally.
-        volatile int64_t input_sequence;
+        std::atomic<int64_t> input_sequence;
 
         InputSlot inputs[kInputCapacity];
 
@@ -230,21 +231,15 @@ namespace anyslider::mmio
         // Latest completely published Led data.
         // Sequence 0: no valid output.
         // Sequence starts at 1 and increases normally.
-        volatile int64_t output_sequence;
+        std::atomic<int64_t> output_sequence;
 
         LedOutput output[kOutputCapacity];
     };
 
 
-    constexpr uint32_t InputSlotIndex(int64_t sequence)
+    constexpr int64_t InputSlotIndex(int64_t sequence)
     {
-        return static_cast<uint32_t>(
-            static_cast<uint64_t>(sequence) % kInputCapacity);
-    }
-    constexpr uint32_t OutputSlotIndex(int64_t sequence)
-    {
-        return static_cast<uint32_t>(
-            static_cast<uint64_t>(sequence) % kOutputCapacity);
+        return sequence % kInputCapacity;
     }
 
 

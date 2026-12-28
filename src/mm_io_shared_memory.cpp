@@ -29,24 +29,6 @@ void InitializeBuffer(mmio::SharedBuffer& buffer, uint32_t capabilities)
     buffer.capabilities = capabilities;
 }
 
-int64_t ReadSequence(const volatile int64_t* sequence)
-{
-    return InterlockedCompareExchange64(const_cast<volatile int64_t*>(sequence), 0, 0);
-}
-
-void WriteAtomicUint64(uint64_t& value, uint64_t valueToWrite)
-{
-    InterlockedExchange64(reinterpret_cast<volatile int64_t*>(&value),
-        static_cast<int64_t>(valueToWrite));
-}
-
-void WriteAtomicUint32(volatile uint32_t& value, uint32_t valueToWrite)
-{
-    InterlockedExchange(
-        reinterpret_cast<volatile LONG*>(&value),
-        static_cast<LONG>(valueToWrite));
-}
-
 bool HasAnyGameButton(const uint64_t (&gamebtn)[mmio::kGameButtonWordCount])
 {
     for (uint32_t word = 0; word < mmio::kGameButtonWordCount; ++word)
@@ -90,15 +72,12 @@ bool TryReadInputSlot(
     mmio::InputSnapshot& result)
 {
     const auto& slot = buffer.inputs[mmio::InputSlotIndex(expectedSequence)];
-    // 先检查读回是不是想要的序列
-    const int64_t before = ReadSequence(&slot.sequence);
-    if (before != expectedSequence)
-        return false;
 
     std::memcpy(&result, &slot.input, sizeof(result));
-
-    // 再检查一次读回的序列，确保在读的时候不会刚好在写入这个slot
-    return ReadSequence(&slot.sequence) == expectedSequence;
+    
+    // 检查读取的是否是想要的那个序列
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return slot.sequence.load(std::memory_order_relaxed) == expectedSequence;
 }
 
 // 对上一次按键和这次最新snapshot进行差分
@@ -126,7 +105,7 @@ MmIoSharedMemory::~MmIoSharedMemory()
     Close();
 }
 
-bool MmIoSharedMemory::OpenOrCreate(std::wstring_view name, uint32_t capabilities)
+bool MmIoSharedMemory::OpenOrCreate(LPCWSTR name, uint32_t capabilities)
 {
     Close();
 
@@ -199,7 +178,7 @@ mmio::SharedBuffer* MmIoSharedMemory::Get() const
 }
 
 bool MmIoConsumer::Initialize(
-    std::wstring_view name,
+    LPCWSTR name,
     uint32_t capabilities,
     uint64_t leaseMs)
 {
@@ -212,9 +191,9 @@ bool MmIoConsumer::Initialize(
     endpoint.protocol_major = mmio::kAbiMajor;
     endpoint.protocol_minor = mmio::kAbiMinor;
     endpoint.started_ms = nowMs;
-    WriteAtomicUint64(endpoint.heartbeat_ms, nowMs);
-    WriteAtomicUint64(endpoint.lease_ms, leaseMs);
-    WriteAtomicUint32(endpoint.game_state, static_cast<uint32_t>(mmio::GameState::Unknown));
+    endpoint.heartbeat_ms.store(nowMs, std::memory_order_relaxed);
+    endpoint.lease_ms = leaseMs;
+    endpoint.game_state.store(mmio::GameState::Unknown, std::memory_order_relaxed);
     ResetButtonState();
     return true;
 }
@@ -232,7 +211,7 @@ void MmIoConsumer::PublishGameState(mmio::GameState state)
     if (!buffer)
         return;
 
-    WriteAtomicUint32(buffer->hook.game_state, static_cast<uint32_t>(state));
+    buffer->hook.game_state.store(state, std::memory_order_relaxed);
 }
 
 bool MmIoConsumer::IsOpen() const
@@ -263,7 +242,7 @@ bool MmIoConsumer::ReadFrame(InputFrame& frame, uint64_t maxLeaseMs)
 
     // 写入时间戳和基础信息
     const uint64_t nowMs = MmIoNowMilliseconds();
-    WriteAtomicUint64(buffer->hook.heartbeat_ms, nowMs);
+    buffer->hook.heartbeat_ms.store(nowMs,std::memory_order_relaxed);
     const uint32_t processId = buffer->producer.process_id;
     const uint64_t startedMs = buffer->producer.started_ms;
 
@@ -281,7 +260,7 @@ bool MmIoConsumer::ReadFrame(InputFrame& frame, uint64_t maxLeaseMs)
     }
 
     int64_t latestSequence;
-    latestSequence = ReadSequence(&buffer->input_sequence);
+    latestSequence = buffer->input_sequence.load(std::memory_order_acquire);
     if (latestSequence <= 0)
     {
         // 无任何输入，同样把之前hold的按钮全部release
@@ -390,7 +369,7 @@ no_input_release_held:
     return hadHeldButtons;
 }
 
-bool MmIoPublisher::Initialize(std::wstring_view name, uint32_t capabilities)
+bool MmIoPublisher::Initialize(LPCWSTR name, uint32_t capabilities)
 {
     if (!shared_memory_.OpenOrCreate(name, capabilities))
         return false;
@@ -402,13 +381,14 @@ bool MmIoPublisher::Initialize(std::wstring_view name, uint32_t capabilities)
     endpoint.protocol_major = mmio::kAbiMajor;
     endpoint.protocol_minor = mmio::kAbiMinor;
     endpoint.started_ms = nowMs;
-    WriteAtomicUint64(endpoint.heartbeat_ms, nowMs);
-    WriteAtomicUint32(endpoint.game_state, static_cast<uint32_t>(mmio::GameState::Unknown));
+    endpoint.heartbeat_ms.store(nowMs, std::memory_order_relaxed);
+    endpoint.heartbeat_ms.store(nowMs, std::memory_order_relaxed);
+    endpoint.game_state.store(mmio::GameState::Unknown, std::memory_order_relaxed);
 
     // A new producer session never exposes snapshots from the previous owner.
-    InterlockedExchange64(&buffer->input_sequence, 0);
+    buffer->input_sequence.store(0, std::memory_order_relaxed);
     for (auto& slot : buffer->inputs)
-        InterlockedExchange64(&slot.sequence, 0);
+        slot.sequence.store(0, std::memory_order_relaxed);
     return true;
 }
 
@@ -423,15 +403,16 @@ bool MmIoPublisher::Publish(const mmio::InputSnapshot& snapshot)
     if (!buffer)
         return false;
 
-    const int64_t nextSequence = ReadSequence(&buffer->input_sequence) + 1;
+    const int64_t nextSequence = 1 + buffer->input_sequence.load(std::memory_order_relaxed);
     auto& slot = buffer->inputs[mmio::InputSlotIndex(nextSequence)];
     
-    std::memcpy(&slot.input, &snapshot, sizeof(snapshot));
-    
-    InterlockedExchange64(&slot.sequence, nextSequence);
-    
-    InterlockedExchange64(&buffer->input_sequence, nextSequence);
-    WriteAtomicUint64(buffer->producer.heartbeat_ms, MmIoNowMilliseconds());
+    slot.input = snapshot;
+    slot.sequence.store(nextSequence, std::memory_order_relaxed);
+
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    buffer->input_sequence.store(nextSequence, std::memory_order_relaxed);
+
+    buffer->producer.heartbeat_ms.store(MmIoNowMilliseconds(), std::memory_order_relaxed);
     return true;
 }
 }

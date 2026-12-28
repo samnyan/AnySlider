@@ -9,7 +9,6 @@
 #include "hook_validation.h"
 #include "mm_io_io3.h"
 #include "mm_io_arcade_slider.h"
-#include <string>
 
 namespace anyslider {
 extern MmIoIo3Frontend io3Frontend;
@@ -68,7 +67,7 @@ uint64_t __fastcall SetOutputHook(void* state, int id, char on) {
     return result;
 }
 }
-bool InitializeMmLedHooks(std::wstring_view name, bool diagnostics) {
+bool InitializeMmLedHooks(LPCWSTR name, bool diagnostics) {
     if (installed) return true;
     auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
@@ -92,7 +91,7 @@ bool InitializeMmLedHooks(std::wstring_view name, bool diagnostics) {
     if (ledNotifyEvent == nullptr) { goto failed; }
     latest = {}; latest.slider[0] = 0x3f;
     packCount = 0; ioCount = 0;
-    mmio::OutputSequence(*mapping.Get()).store(0, std::memory_order_relaxed);
+    mapping.Get()->output_sequence.store(0, std::memory_order_relaxed);
     originalPack = reinterpret_cast<Pack>(base + 0x5a60f0);
     originalSetOutput = reinterpret_cast<SetOutput>(base + 0x2ab300);
     if (!setterBridge.Create(reinterpret_cast<void*>(SetOutputHook))) {
