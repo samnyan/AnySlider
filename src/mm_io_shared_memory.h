@@ -2,8 +2,6 @@
 
 #include "mm_io/shared_memory.h"
 
-#include <string_view>
-
 namespace anyslider
 {
 uint64_t MmIoNowMilliseconds();
@@ -17,7 +15,7 @@ public:
     MmIoSharedMemory(const MmIoSharedMemory&) = delete;
     MmIoSharedMemory& operator=(const MmIoSharedMemory&) = delete;
 
-    bool OpenOrCreate(std::wstring_view name, uint32_t capabilities);
+    bool OpenOrCreate(LPCWSTR name, uint32_t capabilities);
     void Close();
 
     [[nodiscard]] bool IsOpen() const;
@@ -40,7 +38,7 @@ public:
         bool source_active = false;
     };
 
-    bool Initialize(std::wstring_view name, uint32_t capabilities, uint64_t leaseMs);
+    bool Initialize(LPCWSTR name, uint32_t capabilities, uint64_t leaseMs);
     void Shutdown();
     bool ReadFrame(InputFrame& frame, uint64_t maxLeaseMs);
     void PublishGameState(mmio::GameState state);
@@ -61,7 +59,7 @@ private:
 class MmIoPublisher
 {
 public:
-    bool Initialize(std::wstring_view name, uint32_t capabilities);
+    bool Initialize(LPCWSTR name, uint32_t capabilities);
     void Shutdown();
     bool Publish(const mmio::InputSnapshot& snapshot);
 private:

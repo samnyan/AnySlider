@@ -1,8 +1,6 @@
 #pragma once
-#include <string_view>
-#include <functional>
 #include "mm_io/shared_memory.h"
 namespace anyslider {
-bool InitializeMmLedHooks(std::wstring_view name, bool diagnostics);
+bool InitializeMmLedHooks(LPCWSTR name, bool diagnostics);
 void ShutdownMmLedHooks();
 }
